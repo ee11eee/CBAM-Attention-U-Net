@@ -1,0 +1,555 @@
+import numpy as np
+import SimpleITK as sitk
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import KFold
+import tensorflow as tf
+from tensorflow.keras import layers, models
+import os
+from tensorflow.keras.preprocessing.image import load_img, img_to_array
+import glob
+import imageio
+import cv2
+from medpy.metric import hd95
+
+import imageio.v2 as imageio
+import random
+
+
+random.seed(42)
+np.random.seed(42)
+tf.random.set_seed(42)
+
+def preview_and_save_fold_results(model, x_val, y_val, val_filenames, fold_no, num_preview=3,
+                                  img_dir='/content/drive/MyDrive/Colab Notebooks/Tomo_img/image',
+                                  mask_dir='/content/drive/MyDrive/Colab Notebooks/Tomo_img/label_b',
+                                  save_dir='/content/drive/MyDrive/Colab Notebooks/Tomo_img/cbam_fold_previews'):
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+
+    y_pred = model.predict(x_val)
+    indices = np.random.choice(len(x_val), min(num_preview, len(x_val)), replace=False)
+
+    for idx in indices:
+        img_name = val_filenames[idx]
+        print(f"Fold {fold_no} - Preview: {img_name}")
+
+        img_path = os.path.join(img_dir, img_name)
+        mask_name = img_name.replace('_org', '_label')
+        mask_path = os.path.join(mask_dir, mask_name)
+
+        orig_img = imageio.imread(img_path) if os.path.exists(img_path) else np.zeros((128,128,3),dtype=np.uint8)
+        if os.path.exists(mask_path):
+            gt_mask = imageio.imread(mask_path)
+        else:
+            print(f"Warning: Mask not found for {img_name}, path={mask_path}")
+            gt_mask = np.zeros((128,128),dtype=np.uint8) # fallback image
+
+        pred_mask = y_pred[idx]
+        pred_mask_resized = tf.image.resize(pred_mask, (gt_mask.shape[0], gt_mask.shape[1]))
+        pred_mask_bin = (pred_mask_resized > 0.5).numpy().astype(np.uint8)
+        pred_mask_bin = np.squeeze(pred_mask_bin) * 255
+
+        plt.figure(figsize=(12,4))
+        for i, (img, title) in enumerate([
+            (orig_img, "Input"),
+            (gt_mask, "Ground Truth"),
+            (pred_mask_bin, "Prediction")
+        ]):
+            plt.subplot(1,3,i+1)
+            plt.imshow(img, cmap='gray' if i>0 else None)
+            show_name = img_name if i==0 else ("not found" if np.count_nonzero(img)==0 else img_name)
+            plt.title(f"{show_name} - {title}", fontsize=11)
+            plt.axis('off')
+        plt.tight_layout()
+        plt.show()
+
+        pred_save_path = os.path.join(save_dir, f"{os.path.splitext(mask_name)[0]}_pred.png")
+        imageio.imwrite(pred_save_path, pred_mask_bin.astype(np.uint8))
+        print("Saving prediction to:", pred_save_path)
+
+# CBAM 模組
+def cbam_block(input_feature, ratio=16):# 將 ratio 8調16，減少 channel attention 的參數量
+    channel = input_feature.shape[-1]
+
+    # ----- Channel Attention -----
+    shared_layer_one = layers.Dense(channel // ratio,
+                                    activation='relu',
+                                    kernel_initializer='he_normal',
+                                    use_bias=True)
+    shared_layer_two = layers.Dense(channel,
+                                    kernel_initializer='he_normal',
+                                    use_bias=True)
+
+    # Global Average Pooling
+    avg_pool = layers.GlobalAveragePooling2D()(input_feature)
+    avg_pool = layers.Reshape((1,1,channel))(avg_pool)
+    avg_pool = shared_layer_one(avg_pool)
+    avg_pool = shared_layer_two(avg_pool)
+
+    # Global Max Pooling
+    max_pool = layers.GlobalMaxPooling2D()(input_feature)
+    max_pool = layers.Reshape((1,1,channel))(max_pool)
+    max_pool = shared_layer_one(max_pool)
+    max_pool = shared_layer_two(max_pool)
+
+    cbam_feature = layers.Add()([avg_pool, max_pool])
+    cbam_feature = layers.Activation('sigmoid')(cbam_feature)
+    channel_refined = layers.Multiply()([input_feature, cbam_feature])
+
+    # ----- Spatial Attention -----
+    avg_pool_spatial = layers.Lambda(lambda x: tf.reduce_mean(x, axis=-1, keepdims=True))(channel_refined)
+    max_pool_spatial = layers.Lambda(lambda x: tf.reduce_max(x, axis=-1, keepdims=True))(channel_refined)
+    concat = layers.Concatenate(axis=-1)([avg_pool_spatial, max_pool_spatial])
+    spatial_attention = layers.Conv2D(1, (7,7), strides=1, padding='same',
+                                      activation='sigmoid', kernel_initializer='he_normal')(concat)
+    refined_feature = layers.Multiply()([channel_refined, spatial_attention])
+
+    return refined_feature
+
+
+def attention_gate(x, g, inter_channels):
+    """
+    x: encoder 的特徵圖 (skip connection)
+    g: decoder 的上一層特徵圖
+    inter_channels: 中間通道數，一般取 x.shape[-1] // 2
+    """
+    theta_x = layers.Conv2D(inter_channels, 1, strides=1, padding='same')(x)
+    phi_g = layers.Conv2D(inter_channels, 1, strides=1, padding='same')(g)
+    f = layers.Activation('relu')(layers.Add()([theta_x, phi_g]))
+    psi = layers.Conv2D(1, 1, strides=1, padding='same')(f)
+    psi = layers.Activation('sigmoid')(psi)
+    return layers.Multiply()([x, psi])
+
+
+#後處理減少雜訊
+
+def postprocess_mask(mask, min_area=10):
+    """
+    mask: binary uint8 (0,255)
+    去掉小於 min_area 的孤立區域
+    """
+    mask = mask.astype(np.uint8)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    new_mask = np.zeros_like(mask)
+    for cnt in contours:
+        if cv2.contourArea(cnt) >= min_area:
+            cv2.drawContours(new_mask, [cnt], -1, 255, -1)
+    return new_mask
+
+
+# Weighted Binary Cross-Entropy
+def weighted_bce(y_true, y_pred, pos_weight=5.0):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.clip_by_value(y_pred, 1e-6, 1-1e-6)
+    bce = -(pos_weight * y_true * tf.math.log(y_pred) + (1 - y_true) * tf.math.log(1 - y_pred))
+    return tf.reduce_mean(bce)
+
+# Dice Loss
+def dice_loss(y_true, y_pred, smooth=1e-6):
+    y_true_f = tf.reshape(y_true, [-1])
+    y_pred_f = tf.reshape(y_pred, [-1])
+    intersection = tf.reduce_sum(y_true_f * y_pred_f)
+    return 1 - (2. * intersection + smooth) / (tf.reduce_sum(y_true_f) + tf.reduce_sum(y_pred_f) + smooth)
+
+# Surface Loss (邊界距離懲罰)
+def surface_loss(y_true, y_pred):
+    """
+    y_true: binary mask (0,1)
+    y_pred: prediction probabilities (0~1)
+    """
+    y_true_np = tf.cast(y_true, tf.float32)
+    dt.set_shape(y_true.shape)  # 讓 TensorFlow 知道 shape
+
+
+    # 使用 numpy_function 調用 OpenCV 距離變換
+    def distance_transform(mask):
+        mask_uint8 = (mask < 0.5).astype(np.uint8)  # 反向二值化
+        dt = cv2.distanceTransform(mask_uint8, cv2.DIST_L2, 3)
+        return dt.astype(np.float32)
+
+    dt = tf.numpy_function(distance_transform, [y_true_np], tf.float32)
+    return tf.reduce_mean(y_pred * dt)
+
+# Combined Loss
+def combined_loss(y_true, y_pred, alpha=0.5, pos_weight=5.0, surf_weight=0.1):
+    """
+    y_true: ground truth mask (0,1)
+    y_pred: predicted mask probabilities (0~1)
+    alpha: BCE與Dice的權重平衡
+    pos_weight: BCE中正樣本權重
+    surf_weight: Surface Loss 權重
+    """
+    bce = weighted_bce(y_true, y_pred, pos_weight=pos_weight)
+    dice = dice_loss(y_true, y_pred)
+    try:
+        surf = surface_loss(y_true, y_pred)
+    except:
+        surf = tf.constant(0.0, dtype=tf.float32)
+
+    loss = alpha * bce + (1 - alpha) * dice + surf_weight * surf
+    return loss
+
+
+# 1. 建立 U-Net + CBAM模型
+
+def unet_cbam_attention(input_size=(128,128,3), ratio=16):
+    inputs = layers.Input(input_size)
+
+    # Encoder
+    c1 = layers.Conv2D(64,3,activation='relu',padding='same')(inputs)
+    c1 = layers.Conv2D(64,3,activation='relu',padding='same')(c1)
+    p1 = layers.MaxPooling2D((2,2))(c1)
+
+    c2 = layers.Conv2D(128,3,activation='relu',padding='same')(p1)
+    c2 = layers.Conv2D(128,3,activation='relu',padding='same')(c2)
+    p2 = layers.MaxPooling2D((2,2))(c2)
+
+    c3 = layers.Conv2D(256,3,activation='relu',padding='same')(p2)
+    c3 = layers.Conv2D(256,3,activation='relu',padding='same')(c3)
+    p3 = layers.MaxPooling2D((2,2))(c3)
+
+    c4 = layers.Conv2D(512,3,activation='relu',padding='same')(p3)
+    c4 = layers.Conv2D(512,3,activation='relu',padding='same')(c4)
+    c4 = cbam_block(c4, ratio=ratio)  # 最深層加 CBAM
+
+    # Decoder
+    u5 = layers.Conv2DTranspose(256,2,strides=(2,2),padding='same')(c4)
+    c3_att = attention_gate(c3, u5, inter_channels=128)
+    u5 = layers.concatenate([u5, c3_att])
+    c5 = layers.Conv2D(256,3,activation='relu',padding='same')(u5)
+    c5 = layers.Conv2D(256,3,activation='relu',padding='same')(c5)
+
+    u6 = layers.Conv2DTranspose(128,2,strides=(2,2),padding='same')(c5)
+    c2_att = attention_gate(c2, u6, inter_channels=64)
+    u6 = layers.concatenate([u6, c2_att])
+    c6 = layers.Conv2D(128,3,activation='relu',padding='same')(u6)
+    c6 = layers.Conv2D(128,3,activation='relu',padding='same')(c6)
+
+    u7 = layers.Conv2DTranspose(64,2,strides=(2,2),padding='same')(c6)
+    c1_att = attention_gate(c1, u7, inter_channels=32)
+    u7 = layers.concatenate([u7, c1_att])
+    c7 = layers.Conv2D(64,3,activation='relu',padding='same')(u7)
+    c7 = layers.Conv2D(64,3,activation='relu',padding='same')(c7)
+
+    outputs = layers.Conv2D(1,1,activation='sigmoid')(c7)
+
+    model = models.Model(inputs=[inputs], outputs=[outputs])
+    return model
+
+
+# 2. 從資料夾載入圖片與遮罩圖
+def load_images_and_masks(image_dir, mask_dir, img_height, img_width):
+    images = []
+    masks = []
+    filenames = []
+
+    image_files = sorted(glob.glob(os.path.join(image_dir, '*.png')))
+    mask_files = sorted(glob.glob(os.path.join(mask_dir, '*.png')))
+
+    for img_file, mask_file in zip(image_files, mask_files):
+        img = load_img(img_file, target_size=(img_height, img_width), color_mode='rgb')
+        img = img_to_array(img) / 255.0
+        images.append(img)
+
+        mask = load_img(mask_file, target_size=(img_height, img_width), color_mode='grayscale')
+        mask = img_to_array(mask) / 255.0
+        masks.append(mask)
+
+        filenames.append(os.path.basename(img_file))  # 只取檔名，不含路徑
+
+    return np.array(images), np.array(masks), filenames
+
+
+# 設定圖片與遮罩的路徑 (這些是圖片路徑)
+image_dir = '/content/drive/MyDrive/Colab Notebooks/Tomo_img/image'  # 圖片資料夾
+mask_dir = '/content/drive/MyDrive/Colab Notebooks/Tomo_img/label_b'    # 遮罩資料夾
+
+IMG_HEIGHT = 128
+IMG_WIDTH = 128
+
+# 載入資料
+#X_train, y_train = load_images_and_masks(image_dir, mask_dir, IMG_HEIGHT, IMG_WIDTH)
+X_train, y_train, image_filenames = load_images_and_masks(image_dir, mask_dir, IMG_HEIGHT, IMG_WIDTH)
+
+# 3. 計算資料集長度並進行分割
+dataset_size = len(X_train)  # 確認總樣本數
+
+#validation_size = int(0.1 * dataset_size)
+
+# 將10%的資料作為驗證集
+validation_split = 0.1
+validation_size = int(len(X_train) * validation_split)
+
+# 4. 創建訓練集與驗證集
+BATCH_SIZE = 32
+train_dataset = tf.data.Dataset.from_tensor_slices((X_train[:-validation_size], y_train[:-validation_size])).batch(BATCH_SIZE)
+val_dataset = tf.data.Dataset.from_tensor_slices((X_train[-validation_size:], y_train[-validation_size:])).batch(BATCH_SIZE)
+
+# 5. 建立 U-Net 模型並編譯
+model = unet_cbam_attention(input_size=(IMG_HEIGHT, IMG_WIDTH, 3))  # 3 表示 RGB 三通道
+#model.compile(optimizer='adam', loss='binary_crossentropy')
+#model.compile(optimizer='adam', loss=weighted_bce)
+model.compile(optimizer='adam', loss=combined_loss)
+
+
+# 6. 顯示模型預測結果
+def display_sample_predictions(images, masks, model, filenames=None, indices=None, num_samples=3, mask_dir=mask_dir):
+    pred_masks = model.predict(images)
+
+    if indices is None:
+        indices = range(num_samples)
+
+    for idx in indices:
+        plt.figure(figsize=(15, 5))
+
+        # 原圖
+        plt.subplot(1, 3, 1)
+        #plt.imshow(images[idx])
+        plt.imshow(images[idx].squeeze(), cmap='gray')
+        title = f"Input Image"
+        if filenames:
+            title += f": {filenames[idx]}"
+        plt.title(title)
+
+
+        # 真實遮罩（從資料夾讀取）
+        plt.subplot(1, 3, 2)
+        if filenames and mask_dir:
+            mask_path = os.path.join(mask_dir, filenames[idx])
+            if os.path.exists(mask_path):
+                mask_img = imageio.imread(mask_path)
+                plt.imshow(mask_img, cmap='gray')
+                plt.title("Actual Mask")
+            else:
+                plt.text(0.5, 0.5, 'Mask Not Found', ha='center')
+                plt.title("Actual Mask (Missing)")
+        else:
+            plt.text(0.5, 0.5, 'No filename or mask_dir', ha='center')
+            plt.title("Actual Mask")
+        plt.axis('off')
+
+
+        # 預測遮罩
+
+        pred_mask_resized = tf.image.resize(pred_masks[idx], (IMG_HEIGHT, IMG_WIDTH))
+        binary_mask = tf.cast(pred_mask_resized > 0.5, tf.uint8)
+        plt.subplot(1, 3, 3)
+        plt.imshow(tf.squeeze(binary_mask), cmap='gray')
+        plt.title("Predicted Mask")
+
+
+
+        plt.show()
+#===============================================================================================================
+
+
+print('=====================================')
+# 常數
+HD95_UPPER_BOUND = 90.0  # 若兩邊都為空，則返回此值
+
+# 檢查是否為 binary mask
+def arr_is_binary(arr: np.ndarray) -> bool:
+    unique_vals = np.unique(arr)
+    return set(unique_vals).issubset({0, 1})
+
+# 為了避免邊界錯誤而進行 padding
+def pad_sitk_image(img: sitk.Image, pad_width=1, pad_value=0) -> sitk.Image:
+    size = img.GetSize()
+    pad_lower = [pad_width] * img.GetDimension()
+    pad_upper = [pad_width] * img.GetDimension()
+    return sitk.ConstantPad(img, pad_lower, pad_upper, pad_value)
+
+# HD95 計算核心，只回傳 hd95
+def hd95_single_label(gt: sitk.Image, pred: sitk.Image, label: int = 1):
+    gt_arr = sitk.GetArrayFromImage(gt)
+    pred_arr = sitk.GetArrayFromImage(pred)
+
+    if not arr_is_binary(gt_arr) or not arr_is_binary(pred_arr):
+        raise ValueError("Input masks must be binary.")
+
+    if np.sum(gt_arr) == 0 and np.sum(pred_arr) == 0:
+        return HD95_UPPER_BOUND
+
+    if np.sum(gt_arr) == 0 or np.sum(pred_arr) == 0:
+        return HD95_UPPER_BOUND
+
+    gt_padded = pad_sitk_image(gt, pad_width=1)
+    pred_padded = pad_sitk_image(pred, pad_width=1)
+
+    gt_mask = sitk.GetArrayFromImage(gt_padded)
+    pred_mask = sitk.GetArrayFromImage(pred_padded)
+
+    gt_edge = sitk.LabelContour(sitk.GetImageFromArray(gt_mask.astype(np.uint8)))
+    pred_edge = sitk.LabelContour(sitk.GetImageFromArray(pred_mask.astype(np.uint8)))
+
+    gt_pts = np.argwhere(sitk.GetArrayFromImage(gt_edge))
+    pred_pts = np.argwhere(sitk.GetArrayFromImage(pred_edge))
+
+    if len(gt_pts) == 0 or len(pred_pts) == 0:
+        return HD95_UPPER_BOUND
+
+    distances = []
+    for pt in gt_pts:
+        distances.append(np.min(np.linalg.norm(pred_pts - pt, axis=1)))
+    for pt in pred_pts:
+        distances.append(np.min(np.linalg.norm(gt_pts - pt, axis=1)))
+
+    hd95 = np.percentile(distances, 95)
+    return float(hd95)
+
+# 包裝函數，僅回傳 HD95
+from medpy.metric.binary import hd95 as hd95_metric
+
+def compute_hd95(y_true, y_pred, threshold=0.5):
+    # 轉為 bool mask
+    '''
+    y_pred = (y_pred > threshold).astype(np.bool_)
+    y_true = y_true.astype(np.bool_)
+    '''
+    y_pred = (y_pred.squeeze() > threshold).astype(np.bool_)
+    y_true = y_true.squeeze().astype(np.bool_)
+
+    # 防止空遮罩報錯
+    if not np.any(y_true) or not np.any(y_pred):
+        return np.nan  # 或 return 0.0
+
+    try:
+        return hd95_metric(y_pred, y_true)
+    except Exception as e:
+        print("HD95 error:", e)
+        return np.nan
+
+
+# Dice 計算函數
+def compute_dice(true_mask: np.ndarray, pred_mask: np.ndarray, threshold: float = 0.5):
+    pred_binary = (pred_mask > threshold).astype(np.uint8)
+    true_binary = true_mask.astype(np.uint8)
+
+    intersection = np.sum(pred_binary * true_binary)
+    union = np.sum(pred_binary) + np.sum(true_binary)
+
+    if union == 0:
+        return 1.0  # 兩個都為空，視為完美重合
+    return 2.0 * intersection / union
+
+#IoU 計算函數
+def compute_iou(true_mask: np.ndarray, pred_mask: np.ndarray, threshold: float = 0.5):
+    pred_binary = (pred_mask > threshold).astype(np.uint8)
+    true_binary = true_mask.astype(np.uint8)
+
+    intersection = np.sum(pred_binary * true_binary)
+    union = np.sum(pred_binary) + np.sum(true_binary) - intersection
+
+    if union == 0:
+        return 1.0  # 兩個都為空視為完全重合
+    return intersection / union
+
+
+# KFold 分割設定
+from sklearn.model_selection import KFold
+
+def combined_loss(y_true, y_pred, alpha=0.5, pos_weight=5.0):
+    bce = weighted_bce(y_true, y_pred, pos_weight=pos_weight)
+    dice = dice_loss(y_true, y_pred)
+    try:
+        surf = surface_loss(y_true, y_pred)
+    except:
+        surf = 0.0
+    return alpha * bce + (1-alpha) * dice + 0.1*surf  # alpha & 0.1可調
+
+kfold = KFold(n_splits=5, shuffle=True, random_state=42)
+
+all_fold_metrics = []  # 每折每 epoch 的紀錄
+all_hd95 = []          # 每折平均
+all_dice = []
+all_iou = []
+
+fold_num = 1
+for fold_num, (train_idx, val_idx) in enumerate(kfold.split(X_train), 1):
+#for train_idx, val_idx in kfold.split(X_train):
+    print(f"\n--- Fold {fold_num} ---")
+
+    x_train_fold, x_val_fold = X_train[train_idx], X_train[val_idx]
+    y_train_fold, y_val_fold = y_train[train_idx], y_train[val_idx]
+
+    model = unet_cbam_attention(input_size=(IMG_HEIGHT, IMG_WIDTH, 3), ratio=16)
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(1e-4),
+        loss=lambda y_true, y_pred: combined_loss(y_true, y_pred, alpha=0.5, pos_weight=5.0)
+    )
+
+
+
+
+    fold_metrics = {
+        'dice': [],
+        'iou': [],
+        'hd95': []
+    }
+
+
+    for epoch in range(300):
+        print(f"Fold {fold_num} - Epoch {epoch+1}/300")
+        model.fit(x_train_fold, y_train_fold, batch_size=8, epochs=1, verbose=1)  #batch_size=32改8
+
+        y_pred = model.predict(x_val_fold, verbose=0)
+
+
+        epoch_dice = []
+        epoch_iou = []
+        epoch_hd95 = []
+
+        for i in range(len(y_val_fold)):
+
+            #true_mask = y_val_fold[i]
+            #pred_mask = y_pred[i]
+            pred_mask = y_pred[i].squeeze()
+            true_mask = y_val_fold[i].squeeze()
+
+
+
+            epoch_dice.append(compute_dice(true_mask, pred_mask))
+            epoch_iou.append(compute_iou(true_mask, pred_mask))
+            epoch_hd95.append(compute_hd95(true_mask, pred_mask))
+
+
+        fold_metrics['dice'].append(np.mean(epoch_dice))
+        fold_metrics['iou'].append(np.mean(epoch_iou))
+        fold_metrics['hd95'].append(np.nanmean(epoch_hd95))
+
+    # 將每折的 epoch 資料存進總表
+    all_fold_metrics.append(fold_metrics)
+
+    # 每折整體平均
+    mean_dice = np.mean(fold_metrics['dice'])
+    mean_iou = np.mean(fold_metrics['iou'])
+    mean_hd95 = np.nanmean(fold_metrics['hd95'])
+
+    print(f"Fold {fold_num} - HD95: {mean_hd95:.2f}, Dice: {mean_dice:.4f}, IoU: {mean_iou:.4f}")
+
+
+    all_hd95.append(mean_hd95)
+    all_dice.append(mean_dice)
+    all_iou.append(mean_iou)
+
+    fold_save_dir = f'/content/drive/MyDrive/Colab Notebooks/Tomo_img/fold_previews/fold_{fold_num}'
+    preview_and_save_fold_results(
+        model, x_val_fold, y_val_fold, [image_filenames[i] for i in val_idx],
+        fold_no=fold_num, save_dir=fold_save_dir
+    )
+
+    fold_num += 1
+
+
+# 總體平均結果
+print("\n=== Overall K-Fold Results ===")
+print(f"Average HD95: {np.nanmean(all_hd95):.2f}")
+print(f"Average Dice: {np.mean(all_dice):.4f}")
+print(f"Average IoU : {np.mean(all_iou):.4f}")
+
+print('=====================================')
+print("HD95:", all_hd95)
+print("Dice:", all_dice)
+print("IoU:", all_iou)
